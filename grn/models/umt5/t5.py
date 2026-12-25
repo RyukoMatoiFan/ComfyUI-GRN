@@ -499,7 +499,7 @@ class T5EncoderModel:
             shard_fn = partial(shard_model, device_id=device)
             self.model = shard_fn(self.model, sync_module_states=False)
         else:
-            self.model.to(self.device)
+            self.model.to(device=self.device, dtype=dtype)
         # init tokenizer
         self.tokenizer = HuggingfaceTokenizer(
             name=tokenizer_path, seq_len=text_len, clean='whitespace')

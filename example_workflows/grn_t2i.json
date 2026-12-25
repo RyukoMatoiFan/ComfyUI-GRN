@@ -6,7 +6,7 @@
       "id": 1,
       "type": "GRNLoader",
       "pos": [0, 0],
-      "size": [420, 190],
+      "size": [420, 220],
       "flags": {},
       "order": 0,
       "mode": 0,
@@ -19,7 +19,8 @@
         "umt5-xxl/models_t5_umt5-xxl-enc-bf16.pth",
         "bfloat16",
         "none",
-        "none"
+        "none",
+        false
       ]
     },
     {
@@ -72,7 +73,7 @@
         {"name": "fps", "type": "INT", "slot_index": 1, "links": null}
       ],
       "properties": {"Node name for S&R": "GRNGenerate"},
-      "widgets_values": ["0.25M (512px)", "1.0", 2.0, 42, "fixed", 3.0, 1.0, 50, 1.0]
+      "widgets_values": ["0.25M (512px)", "1:1 (square)", 2.0, 42, "fixed", 3.0, 1.0, 50, 1.0]
     },
     {
       "id": 5,

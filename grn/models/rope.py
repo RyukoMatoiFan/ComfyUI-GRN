@@ -7,7 +7,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-from timm.layers import DropPath, drop_path
 from torch.utils.checkpoint import checkpoint
 
 

@@ -1,4 +1,4 @@
-"""Small, dependency-free LoRA implementation used by GRN training/inference."""
+"""Small, dependency-free LoRA implementation for GRN adapters."""
 
 from __future__ import annotations
 
@@ -89,11 +89,11 @@ class FrozenInt8Linear(nn.Module):
         self.in_features = linear.in_features
         self.out_features = linear.out_features
         self.register_buffer("qweight", qweight)
-        self.register_buffer("scale", scale.to(torch.bfloat16))
+        self.register_buffer("scale", scale.to(linear.weight.dtype))
         if linear.bias is None:
             self.register_buffer("frozen_bias", None)
         else:
-            self.register_buffer("frozen_bias", linear.bias.detach().to(torch.bfloat16))
+            self.register_buffer("frozen_bias", linear.bias.detach().to(linear.weight.dtype))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return _FrozenInt8LinearFn.apply(x, self.qweight, self.scale, self.frozen_bias)
@@ -142,7 +142,7 @@ def inject_lora(model: nn.Module, config: LoRAConfig) -> List[str]:
     if not replaced:
         raise ValueError(
             f"No Linear modules matched LoRA targets {list(config.targets)}. "
-            "Check --lora_targets against model.named_modules()."
+            "Check the adapter targets against model.named_modules()."
         )
     return replaced
 

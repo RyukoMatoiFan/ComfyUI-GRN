@@ -43,8 +43,8 @@ def bit_label2raw_feature(bit_labels, hbq_round):
         raw_features = raw_features + interval * torch.where(bit_labels[:,round_ind] == 1, +1, -1)
     return raw_features # [B,d,t,h,w]
 
-def multiclass_labels2onehot_input(labels, num_classes):
+def multiclass_labels2onehot_input(labels, num_classes, dtype: torch.dtype = torch.float32):
     B,d,t,h,w = labels.shape
     onehot_input = torch.nn.functional.one_hot(labels.to(torch.long), num_classes) # [B,d,t,h,w] -> [B,d,t,h,w,num_classes]
-    onehot_input = onehot_input.permute(0,1,5,2,3,4).reshape(B,d*num_classes,t,h,w).float() # [B,d,t,h,w,num_classes] -> [B,d,num_classes,t,h,w] -> [B,d*num_classes,t,h,w]
+    onehot_input = onehot_input.permute(0,1,5,2,3,4).reshape(B,d*num_classes,t,h,w).to(dtype) # [B,d,t,h,w,num_classes] -> [B,d,num_classes,t,h,w] -> [B,d*num_classes,t,h,w]
     return onehot_input

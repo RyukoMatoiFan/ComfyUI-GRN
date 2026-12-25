@@ -110,7 +110,7 @@ class TimestepEmbedder(nn.Module):
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
         t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
-        return self.mlp(t_freq)
+        return self.mlp(t_freq.to(self.mlp[0].bias.dtype))
 
 
 def bld_to_bthwd(item: torch.Tensor, patch_time: int, patch_height: int, patch_width: int, apply_spatial_patchify: bool = False) -> torch.Tensor:
@@ -139,8 +139,8 @@ class FsqHead(nn.Module):
         self.norm = FastRMSNorm(hidden_dim)
 
     def forward(self, x: torch.Tensor, e: Optional[torch.Tensor] = None) -> torch.Tensor:
-        with torch.amp.autocast('cuda', dtype=torch.float32):
-            return self.proj(self.norm(x))
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            return self.proj(self.norm(x).to(self.norm.weight.dtype))
 
 
 class GRN(nn.Module):
@@ -238,19 +238,17 @@ class GRN(nn.Module):
             self.scale_or_time_projection = nn.Sequential(nn.SiLU(), nn.Linear(self.embed_dim, self.embed_dim * 6))
 
         # RoPE grid initialization
-        with torch.amp.autocast('cuda', dtype=torch.float32):
-            self.rope2d_freqs_grid = precompute_rope3d_freqs_grid(
-                dim=self.embed_dim // self.num_heads,
-                rope2d_normalized_by_hw=self.rope2d_normalized_by_hw,
-                activated_h_div_w_templates=self.train_h_div_w_list,
-                max_scales=1010, # never used
-                max_frames=int(self.video_frames / other_args.temporal_compress_rate + 1),
-                max_height=1800 // 8,
-                max_width=1800 // 8,
-                text_maxlen=self.text_maxlen,
-                args=other_args,
-            )
-
+        self.rope2d_freqs_grid = precompute_rope3d_freqs_grid(
+            dim=self.embed_dim // self.num_heads,
+            rope2d_normalized_by_hw=self.rope2d_normalized_by_hw,
+            activated_h_div_w_templates=self.train_h_div_w_list,
+            max_scales=1010, # never used
+            max_frames=int(self.video_frames / other_args.temporal_compress_rate + 1),
+            max_height=1800 // 8,
+            max_width=1800 // 8,
+            text_maxlen=self.text_maxlen,
+            args=other_args,
+        )
         self.word_embed = nn.Linear(self.visual_embedding_in_dim, self.embed_dim)
         self.head = FsqHead(
             hidden_dim=self.embed_dim,
@@ -348,7 +346,7 @@ class GRN(nn.Module):
 
     def get_logits_during_infer(self, hidden_states: torch.Tensor, e: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Get logits during inference."""
-        return self.head(hidden_states.float(), e)
+        return self.head(hidden_states.float(), e).float()
 
     def forward(
         self,
@@ -388,20 +386,20 @@ class GRN(nn.Module):
         # word embedding
         sub_L_list = [item.shape[1] for item in x_BLC]
         cat_x_BLC = torch.cat(x_BLC, dim=1)
-        with torch.amp.autocast('cuda', dtype=torch.float32):
-            cat_x_BLC = self.word_embed(cat_x_BLC.float())
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            cat_x_BLC = self.word_embed(cat_x_BLC.to(self.head.norm.weight.dtype))
         x_BLC = list(torch.split(cat_x_BLC, sub_L_list, dim=1))
 
         # text tokens embedding
         kv_compact, lens, cu_seqlens_k, max_seqlen_k, _ = label_B_or_BLT
-        with torch.amp.autocast('cuda', dtype=torch.float32):
-            kv_compact = self.text_proj(kv_compact).contiguous() # [sum(lens), C]
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            kv_compact = self.text_proj(kv_compact.to(self.head.norm.weight.dtype)).contiguous() # [sum(lens), C]
         kv_compact_splits = torch.split(kv_compact, lens, dim=0)
 
         # scale tokens embedding
         scale_token_ids = torch.tensor([info["scale_token_id"] for info in other_info_by_scale], device=device)
-        with torch.amp.autocast("cuda", dtype=torch.float32):
-            pt_tokens = self.pt_embedder((scale_token_ids)) # [num_scales, C]
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            pt_tokens = self.pt_embedder(scale_token_ids) # [num_scales, C]
 
         # construct final X_BLC input, [visual token, text token, scale token]
         x_BLC_lists = []
@@ -425,7 +423,7 @@ class GRN(nn.Module):
 
         # calculate time or scale embeddings
         if self.other_args.use_ada_layer_norm:
-            with torch.amp.autocast('cuda', dtype=torch.float32):
+            with torch.amp.autocast(device_type=device.type, enabled=False):
                 e = self.scale_or_time_embedding(sinusoidal_embedding_1d(self.scale_or_time_dim, scale_or_time_ids).float()) # [1, visual_seq_len,] -> [1, visual_seq_len, 256] -> [1, visual_seq_len, C]
                 if e.shape[1] < x_BLC.shape[1]:
                     e = F.pad(e, (0,0,0,x_BLC.shape[1]-e.shape[1]), 'constant', 0.) # [1, visual_seq_len, C] -> [1, L, C]
@@ -468,7 +466,7 @@ class GRN(nn.Module):
             cu_seqlens_k = torch.cat((cu_seqlens_k, cu_seqlens_k_un[1:] + cu_seqlens_k[-1]), dim=0)
             max_seqlen_k = max(max_seqlen_k, max_seqlen_k_un)
             lens = lens + lens_un
-        kv_compact = self.text_proj(kv_compact).contiguous()
+        kv_compact = self.text_proj(kv_compact.to(self.head.norm.weight.dtype)).contiguous()
         return kv_compact, lens
 
     def embeds_codes2input(self, last_stage: torch.Tensor) -> torch.Tensor:
@@ -492,8 +490,8 @@ class GRN(nn.Module):
         left = (resized_w - tgt_w) // 2
         image = image[:, :, top:top + tgt_h, left:left + tgt_w]
         img_bcthw = image.mul(2).sub(1).unsqueeze(2)
-        device = next(vae.parameters()).device
-        raw_features, _, _ = vae.encode_for_raw_features(img_bcthw.to(device), scale_schedule=None, slice=True)
+        weight = next(vae.parameters())
+        raw_features, _, _ = vae.encode_for_raw_features(img_bcthw.to(weight), scale_schedule=None, slice=True)
         labels = raw_feature2bit_label(raw_features[0], hbq_round=self.other_args.hbq_round) # [B, hbq_round * d, t, h, w]
         return labels
 
@@ -513,6 +511,8 @@ class GRN(nn.Module):
         noise_list: Optional[List[torch.Tensor]] = None,
         first_frame_condition: bool = False,
         first_frame_image: Optional[torch.Tensor] = None,
+        first_frame_labels: Optional[torch.Tensor] = None,
+        chunk_offload_device: Optional[torch.device] = None,
         **kwargs: Any,
     ):
         """Autoregressive inference loop for the GRN model."""
@@ -521,7 +521,8 @@ class GRN(nn.Module):
 
         from grn.schedules.global_refine import shift_pt
 
-        infer_device = next(self.parameters()).device
+        self.entrophy_statistics.clear()
+        infer_device = self.head.norm.weight.device
         rng = torch.Generator(device=infer_device)
         rng.manual_seed(int(g_seed if g_seed is not None else 0))
         assert len(cfg_list) >= len(scale_schedule), "Not enough CFG values for scales"
@@ -532,7 +533,24 @@ class GRN(nn.Module):
         total_steps = args.max_infer_steps
         progress_callback = getattr(args, "progress_callback", None)
         interrupt_callback = getattr(args, "interrupt_callback", None)
-        block_chunks = self.block_chunks if self.num_block_chunks > 1 else self.blocks
+
+        def run_blocks(
+            x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, rope_cache: torch.Tensor
+        ) -> torch.Tensor:
+            for chunk in self.block_chunks:
+                try:
+                    if chunk_offload_device is not None:
+                        chunk.to(x.device)
+                    x = chunk(
+                        x=x, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen,
+                        e0=None, attn_bias_or_two_vector=None,
+                        rope2d_freqs_grid=rope_cache, last_diffusion_step=False,
+                    )
+                finally:
+                    if chunk_offload_device is not None:
+                        chunk.to(chunk_offload_device)
+            return x
+
         use_cfg = True
         cfg_interval = float(args.cfg_type.split('_')[-1])
         full_pt, ph, pw = scale_schedule[0]
@@ -568,8 +586,10 @@ class GRN(nn.Module):
             absolute_gt_labels = noise_list[0].to(infer_device).permute(0,2,3,4,1) # [B,d,t,h,w] -> [B,t,h,w,d]
         assert len(scale_schedule) == 1
         if first_frame_condition:
-            first_frame_labels = self.encode_first_frame(vae, first_frame_image, ph*16, pw*16)[:,:,:1] # [B,d,1,h,w]
-            first_frame_tokens_cond = self.embeds_codes2input(multiclass_labels2onehot_input(first_frame_labels, classes))
+            if first_frame_labels is None:
+                first_frame_labels = self.encode_first_frame(vae, first_frame_image, ph*16, pw*16)
+            first_frame_labels = first_frame_labels[:, :, :1].to(device)
+            first_frame_tokens_cond = self.embeds_codes2input(multiclass_labels2onehot_input(first_frame_labels, classes, infer_dtype))
             fist_frame_rope_cache = get_visual_rope_embeds(self.rope2d_freqs_grid, (1, ph, pw), device, args.mapped_h_div_w_template, t_offset=0)
             visual_rope_cache = torch.cat((visual_rope_cache, fist_frame_rope_cache), dim=4)
             tmp_seqlens = [mul_pt_ph_pw + ph * pw + lens[0] + args.add_scale_token, mul_pt_ph_pw + lens[1] + ph * pw + args.add_scale_token]
@@ -580,7 +600,7 @@ class GRN(nn.Module):
         # PyTorch SDPA cannot express that packing without a dense quadratic
         # block mask. Run the CFG branches independently in the fallback path
         # so SDPA can use its memory-efficient unmasked kernel.
-        split_cfg = args.use_slow_attn
+        split_cfg = args.use_slow_attn or device.type != "cuda" or infer_dtype == torch.float32
         if split_cfg:
             rope_cache_cond = torch.cat(
                 [visual_rope_cache, rope_cache_text_cond, scale_token_rope_cache],
@@ -596,7 +616,6 @@ class GRN(nn.Module):
             cu_seqlens_uncond = torch.tensor(
                 [0, tmp_seqlens[1]], device=device, dtype=torch.int32
             )
-            attn_mask = None
         else:
             rope_cache = torch.cat(
                 [
@@ -615,7 +634,6 @@ class GRN(nn.Module):
                 .to(torch.int32)
             )
             max_seqlen = max(tmp_seqlens)
-            attn_mask = None
 
         pure_rand_labels = torch.randint(
             low=0,
@@ -636,8 +654,8 @@ class GRN(nn.Module):
                 self.entrophy_statistics.append([])
             repeat_idx += 1 # index scale tokens, very important
             cfg = cfg_list[0] if cur_pt >= cfg_interval else 1.0
-            last_stage = self.embeds_codes2input(multiclass_labels2onehot_input(mixed_xt, classes))
-            pt_tokens = self.pt_embedder(torch.tensor([cur_pt], device=device)).unsqueeze(0)
+            last_stage = self.embeds_codes2input(multiclass_labels2onehot_input(mixed_xt, classes, infer_dtype))
+            pt_tokens = self.pt_embedder(torch.tensor([cur_pt], device=device, dtype=torch.float32)).unsqueeze(0)
             # [visual tokens, text tokens, pt tokens]
             if first_frame_condition:
                 last_stage_cond = torch.cat((last_stage, first_frame_tokens_cond, prefix_tokens[0].unsqueeze(0), pt_tokens), dim=1)
@@ -645,33 +663,16 @@ class GRN(nn.Module):
             else:
                 last_stage_cond = torch.cat((last_stage, prefix_tokens[0].unsqueeze(0), pt_tokens), dim=1)
                 last_stage_uncond = torch.cat((last_stage, prefix_tokens[1].unsqueeze(0), pt_tokens), dim=1)
-            e, e0 = None, None
-            last_diffusion_step = False
+            e = None
             if split_cfg:
-                for b in block_chunks:
-                    last_stage_cond = b(
-                        x=last_stage_cond,
-                        cu_seqlens=cu_seqlens_cond,
-                        max_seqlen=tmp_seqlens[0],
-                        e0=e0,
-                        attn_bias_or_two_vector=None,
-                        attn_fn=None,
-                        rope2d_freqs_grid=rope_cache_cond,
-                        last_diffusion_step=last_diffusion_step,
-                    )
+                last_stage_cond = run_blocks(
+                    last_stage_cond, cu_seqlens_cond, tmp_seqlens[0], rope_cache_cond
+                )
                 cond_logits = self.get_logits_during_infer(last_stage_cond, e=e)
                 del last_stage_cond
-                for b in block_chunks:
-                    last_stage_uncond = b(
-                        x=last_stage_uncond,
-                        cu_seqlens=cu_seqlens_uncond,
-                        max_seqlen=tmp_seqlens[1],
-                        e0=e0,
-                        attn_bias_or_two_vector=None,
-                        attn_fn=None,
-                        rope2d_freqs_grid=rope_cache_uncond,
-                        last_diffusion_step=last_diffusion_step,
-                    )
+                last_stage_uncond = run_blocks(
+                    last_stage_uncond, cu_seqlens_uncond, tmp_seqlens[1], rope_cache_uncond
+                )
                 uncond_logits = self.get_logits_during_infer(last_stage_uncond, e=e)
                 del last_stage_uncond
                 tmp_bs = cond_logits.shape[0]
@@ -686,17 +687,9 @@ class GRN(nn.Module):
                 last_stage = torch.cat(
                     [last_stage_cond, last_stage_uncond], dim=1
                 )
-                for b in block_chunks:
-                    last_stage = b(
-                        x=last_stage,
-                        cu_seqlens=cu_seqlens,
-                        max_seqlen=max_seqlen,
-                        e0=e0,
-                        attn_bias_or_two_vector=attn_mask,
-                        attn_fn=None,
-                        rope2d_freqs_grid=rope_cache,
-                        last_diffusion_step=last_diffusion_step,
-                    )
+                last_stage = run_blocks(
+                    last_stage, cu_seqlens, max_seqlen, rope_cache
+                )
                 logits = self.get_logits_during_infer(last_stage, e=e)
                 tmp_bs, tmp_seq_len = logits.shape[:2]
                 logits = logits.reshape(
@@ -710,7 +703,7 @@ class GRN(nn.Module):
             categories = pred_cond_logits.shape[-1]
             entrophy = (-pred_cond_probs * torch.log2(pred_cond_probs)).sum(-1).mean().item() / np.log2(categories)
 
-            pt_unshift = (cur_inner_round_si + 1) / (args.complexity_aware_Tmax - 1)
+            pt_unshift = (cur_inner_round_si + 1) / max(1, args.complexity_aware_Tmax - 1)
             pt_shift = shift_pt(min(1., pt_unshift), args.snr_shift)
             next_pt = 1 - np.cos(np.pi/2*pt_shift)
             next_pt = next_pt * 0.95

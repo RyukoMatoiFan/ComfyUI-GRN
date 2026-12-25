@@ -51,3 +51,13 @@ def test_int8_frozen_base_executes():
     output = model(torch.randn(4, 8, dtype=torch.bfloat16))
     assert output.shape == (4, 8)
     assert torch.isfinite(output).all()
+
+
+def test_standalone_int8_preserves_float32_bias_and_output():
+    torch.manual_seed(7)
+    model = TinyAttention().requires_grad_(False)
+    x = torch.randn(4, 8)
+    expected = model(x)
+    assert quantize_frozen_linears_int8(model) == ["q_proj", "o_proj"]
+    assert model.q_proj.bias.dtype == torch.float32
+    torch.testing.assert_close(model(x), expected, atol=0.01, rtol=0.01)

@@ -3,7 +3,6 @@ import os
 import os.path as osp
 
 import torch
-import torch.cuda.amp as amp
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
@@ -899,7 +898,7 @@ class HBQ_Tokenizer(WanVAE_):
             B, C, H, W = x.shape
             T = 1
             x = x.unsqueeze(2)
-        with torch.amp.autocast("cuda", dtype=torch.float):
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
             z = self.encode(x)
         return [z], None, None
 
@@ -923,6 +922,6 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", **kwargs):
     # load checkpoint
     logging.info(f"loading {pretrained_path}")
     model.load_state_dict(
-        torch.load(pretrained_path, map_location=device), assign=True)
+        torch.load(pretrained_path, map_location=device, weights_only=True), assign=True)
 
     return model

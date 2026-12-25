@@ -3,7 +3,6 @@ import string
 
 import ftfy
 import regex as re
-from transformers import AutoTokenizer
 
 __all__ = ['HuggingfaceTokenizer']
 
@@ -41,7 +40,8 @@ class HuggingfaceTokenizer:
         self.seq_len = seq_len
         self.clean = clean
 
-        # init tokenizer
+        from transformers import AutoTokenizer
+
         self.tokenizer = AutoTokenizer.from_pretrained(name, **kwargs)
         self.vocab_size = self.tokenizer.vocab_size
 

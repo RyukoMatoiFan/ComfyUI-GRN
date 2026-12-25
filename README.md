@@ -67,6 +67,12 @@ For video, connect the `video` output of **GRN Autoregressive Generate Video**
 directly to ComfyUI's **Save Video** node. No frame-batch conversion node or
 separate fps connection is required (the released models use 16 fps).
 
+Choose an aspect ratio by **width:height**, for example `16:9 (landscape)`,
+`1:1 (square)` or `9:16 (portrait)`. Saved numeric values still use GRN's
+height/width convention, so `0.5625` means landscape. GRN selects the nearest
+available template. Native video output requires a ComfyUI build with
+`comfy_api.latest`.
+
 Resolution is selected by the training pixel budget. The displayed square size
 is approximate for non-square aspect ratios:
 
@@ -85,16 +91,27 @@ connected ComfyUI image in memory; no temporary image or video files are used.
 
 ## Memory notes
 
-The 8B checkpoint is large. The loader wraps the transformer, UMT5, and HBQ
-modules in ComfyUI model patchers so the text encoder can be offloaded before
-generation and ComfyUI can apply its configured VRAM policy. Start with
-`bfloat16`, `0.06M`, and a short duration when validating a new installation.
+Start with `bfloat16`, `0.06M` and a short duration. The loader applies
+`weight_dtype` to both the transformer and UMT5.
 
-When FlashAttention is unavailable, CFG positive and negative branches are
-evaluated separately. This avoids a quadratic block-diagonal attention mask at
-high video resolutions. GRN sampling and HBQ decoding are also staged: the
-transformer is offloaded before the video decoder is loaded, allowing ComfyUI's
-model manager to reclaim the sampling-stage VRAM before decode.
+- Set `lora_base_quantization` to `int8` to store frozen transformer linear
+  weights in INT8, even with `lora` set to `none`. Each layer converts its
+  weights back to the compute dtype during inference. This saves weight
+  memory and can change output slightly.
+- Enable `low_vram` to transfer one transformer block chunk at a time and
+  offload it after use. This trades speed for lower peak memory. Savings
+  depend on the checkpoint's chunk count. The default loads the full
+  transformer for sampling, including under ComfyUI's `--lowvram` setting.
+
+GRN offloads UMT5 after prompt encoding. I2V encodes the first frame and
+offloads HBQ before sampling. The transformer is released before HBQ decodes
+the result. Resolution and duration still affect activation memory.
+
+## Offline tests
+
+With PyTorch and the runtime dependencies installed, install `pytest>=7.0`
+and run `python -m pytest -q` from the repository root. Tests use synthetic
+CPU weights and local ComfyUI stubs and require no model downloads.
 
 ## License and provenance
 

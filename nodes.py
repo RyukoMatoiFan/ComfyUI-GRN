@@ -8,7 +8,6 @@ from fractions import Fraction
 import folder_paths
 import comfy.model_management
 import comfy.utils
-from comfy_api.latest import InputImpl, Types
 
 
 GRN_MODELS_DIR = os.path.join(folder_paths.models_dir, "grn")
@@ -117,10 +116,16 @@ class GRNLoader:
                     ["none", "int8"],
                     {
                         "tooltip": "INT8 stores frozen base Linear weights compactly. "
-                        "It is only applied when a LoRA is selected."
+                        "Works with or without a LoRA."
                     },
                 ),
-            }
+            },
+            "optional": {
+                "low_vram": (
+                    "BOOLEAN",
+                    {"default": False, "tooltip": "Stream one transformer chunk at a time."},
+                ),
+            },
         }
 
     RETURN_TYPES = ("GRN_MODEL",)
@@ -136,6 +141,7 @@ class GRNLoader:
         weight_dtype="bfloat16",
         lora="none",
         lora_base_quantization="none",
+        low_vram=False,
     ):
         from .runtime import load_bundle
 
@@ -153,6 +159,7 @@ class GRNLoader:
                 weight_dtype,
                 lora_path,
                 lora_base_quantization,
+                low_vram=low_vram,
             ),
         )
 
@@ -231,15 +238,23 @@ class GRNGenerate:
                 ),
                 "aspect_ratio": (
                     [
-                        "1.7777777778",
-                        "1.5",
-                        "1.3333333333",
-                        "1.0",
-                        "0.75",
-                        "0.6666666667",
-                        "0.5625",
+                        "3:1 (landscape)",
+                        "5:2 (landscape)",
+                        "2:1 (landscape)",
+                        "16:9 (landscape)",
+                        "3:2 (landscape)",
+                        "4:3 (landscape)",
+                        "29:25 (landscape)",
+                        "1:1 (square)",
+                        "25:29 (portrait)",
+                        "3:4 (portrait)",
+                        "2:3 (portrait)",
+                        "9:16 (portrait)",
+                        "1:2 (portrait)",
+                        "2:5 (portrait)",
+                        "1:3 (portrait)",
                     ],
-                    {"default": "1.0"},
+                    {"default": "1:1 (square)"},
                 ),
                 "duration": (
                     "FLOAT",
@@ -284,6 +299,17 @@ class GRNGenerate:
                 )
             },
         }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, aspect_ratio="1:1 (square)"):
+        # ComfyUI otherwise rejects older numeric widgets before execution.
+        from .runtime import parse_aspect_ratio_to_h_div_w
+
+        try:
+            parse_aspect_ratio_to_h_div_w(aspect_ratio)
+        except (ValueError, TypeError):
+            return "Expected a positive W:H aspect ratio or numeric H/W"
+        return True
 
     RETURN_TYPES = ("IMAGE", "INT")
     RETURN_NAMES = ("images", "fps")
@@ -346,6 +372,13 @@ class GRNGenerateVideo(GRNGenerate):
         snr_shift,
         first_frame=None,
     ):
+        try:
+            from comfy_api.latest import InputImpl, Types
+        except ImportError as exc:
+            raise RuntimeError(
+                "GRN Generate Video requires comfy_api.latest. Update ComfyUI for VIDEO output."
+            ) from exc
+
         if conditioning["task"] == "T2I":
             raise ValueError(
                 "GRN Generate Video requires T2V or I2V conditioning. "

@@ -6,7 +6,7 @@
       "id": 1,
       "type": "GRNLoader",
       "pos": [0, 0],
-      "size": [420, 190],
+      "size": [420, 220],
       "flags": {},
       "order": 0,
       "mode": 0,
@@ -19,7 +19,8 @@
         "umt5-xxl/models_t5_umt5-xxl-enc-bf16.pth",
         "bfloat16",
         "none",
-        "none"
+        "none",
+        false
       ]
     },
     {
@@ -69,7 +70,7 @@
       ],
       "outputs": [{"name": "video", "type": "VIDEO", "slot_index": 0, "links": [5]}],
       "properties": {"Node name for S&R": "GRNGenerateVideo"},
-      "widgets_values": ["0.06M (256px)", "1.7777777778", 2.0, 42, "fixed", 3.0, 1.0, 50, 1.0]
+      "widgets_values": ["0.06M (256px)", "16:9 (landscape)", 2.0, 42, "fixed", 3.0, 1.0, 50, 1.0]
     },
     {
       "id": 5,

@@ -31,7 +31,7 @@ def video_encode(
     vae,
     inp_B3HW,
     vae_features=None,
-    device='cuda',
+    device=None,
     args=None,
     infer_mode=False,
     rope2d_freqs_grid=None,
@@ -44,12 +44,15 @@ def video_encode(
     meta_list=None,
     **kwargs,
 ):
+    feature_device = inp_B3HW.device if vae_features is None else vae_features[0][-1].device
+    if device is None:
+        device = feature_device
     if rank_vary_generator is not None:
         numpy_generator = rank_vary_generator['numpy_generator']
         torch_cuda_generator = rank_vary_generator['torch_cuda_generator']
     else:
         numpy_generator = np.random.default_rng()
-        torch_cuda_generator = torch.Generator(device='cuda')
+        torch_cuda_generator = torch.Generator(device=feature_device)
 
     if vae_features is None:
         raw_features, _, _ = vae.encode_for_raw_features(inp_B3HW, scale_schedule=None, slice=True)
@@ -68,7 +71,7 @@ def video_encode(
     visual_rope_cache_list = []
     other_info_by_scale = []
     scale_lengths = []
-    with torch.amp.autocast('cuda', enabled = False):
+    with torch.amp.autocast(device_type=feature_device.type, enabled=False):
         for example_ind, raw_features in enumerate(raw_features_list):
             meta = meta_list[example_ind]
             gt_all_bit_indices.append([])

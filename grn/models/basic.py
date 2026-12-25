@@ -171,7 +171,8 @@ class SelfAttention(nn.Module):
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
 
-        if attn_bias_or_two_vector is None and flash_attn_varlen_func is not None:
+        if (attn_bias_or_two_vector is None and flash_attn_varlen_func is not None
+                and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16)):
             # fa4, flash_attn_func input/output should be (batch_size, seqlen, nheads, headdim)
             attn_output = flash_attn_varlen_func(
                 q = query_states.squeeze(0),
@@ -228,19 +229,19 @@ class SelfAttnBlock(nn.Module):
         if self.use_ada_layer_norm:
             assert e0.dtype == torch.float32
             e = e0
-            with torch.amp.autocast('cuda', dtype=torch.float32):
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 e = (self.modulation.unsqueeze(0) + e).chunk(6, dim=2)
             residual = x
             hidden_states = x
             hidden_states = self.input_layernorm(hidden_states).float() * (1 + e[1].squeeze(2)) + e[0].squeeze(2)
             hidden_states = self.attn(hidden_states, cu_seqlens, max_seqlen, attn_bias_or_two_vector, attn_fn, rope2d_freqs_grid, scale_ind, context_info, last_diffusion_step, ref_text_scale_inds, use_cfg, split_cond_uncond, **kwargs)
-            with torch.amp.autocast('cuda', dtype=torch.float32):
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 hidden_states = residual + hidden_states * e[2].squeeze(2)
             # Fully Connected
             residual = hidden_states
             hidden_states = self.post_attention_layernorm(hidden_states).float() * (1 + e[4].squeeze(2)) + e[3].squeeze(2)
             hidden_states = self.mlp(hidden_states)
-            with torch.amp.autocast('cuda', dtype=torch.float32):
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 hidden_states = residual + hidden_states * e[5].squeeze(2)
         else:
             residual = x

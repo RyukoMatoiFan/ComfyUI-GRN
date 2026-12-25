@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
+import math
 import re
+from copy import copy
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +43,7 @@ class GRNBundle:
     args: SimpleNamespace
     architecture: str
     lora_config: Any = None
+    streamed_model: GRN | None = None
 
 
 def default_args() -> SimpleNamespace:
@@ -180,6 +182,7 @@ def load_bundle(
     weight_dtype: str = "bfloat16",
     lora_path: str | None = None,
     lora_base_quantization: str = "none",
+    low_vram: bool = False,
 ) -> GRNBundle:
     args = default_args()
 
@@ -198,16 +201,19 @@ def load_bundle(
         )
     vae.load_state_dict(vae_state, strict=True, assign=True)
     vae.eval().requires_grad_(False)
+    if weight_dtype == "float32":
+        vae.float()
     del vae_payload, vae_state
 
     transformer_state = _load_state_dict(transformer_path)
     arch = _infer_architecture(transformer_state)
-    if weight_dtype == "bfloat16":
-        for key, value in transformer_state.items():
-            if value.is_floating_point():
-                transformer_state[key] = value.to(torch.bfloat16)
-    elif weight_dtype != "float32":
+    if weight_dtype not in ("bfloat16", "float32"):
         raise ValueError(f"Unsupported GRN weight dtype: {weight_dtype}")
+    dtype = torch.bfloat16 if weight_dtype == "bfloat16" else torch.float32
+    args.bf16 = int(dtype == torch.bfloat16)
+    for key, value in transformer_state.items():
+        if value.is_floating_point():
+            transformer_state[key] = value.to(dtype)
     with torch.device("meta"):
         transformer = GRN(
             vae_local=vae,
@@ -252,13 +258,21 @@ def load_bundle(
     lora_config = None
     if lora_path:
         lora_config = load_lora_adapter(transformer, lora_path)
-        if lora_base_quantization == "int8":
-            quantize_frozen_linears_int8(transformer)
-        transformer.requires_grad_(False)
+        transformer.eval().requires_grad_(False)
+    if lora_base_quantization == "int8":
+        quantize_frozen_linears_int8(transformer)
+
+    # Keep streamed blocks outside the patcher's full-load traversal.
+    resident = transformer
+    if low_vram:
+        resident = torch.nn.ModuleDict({
+            name: module for name, module in transformer.named_children()
+            if name != "block_chunks"
+        })
 
     text_wrapper = T5EncoderModel(
         text_len=512,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device=model_management.text_encoder_offload_device(),
         checkpoint_path=text_encoder_path,
         tokenizer_path=tokenizer_path,
@@ -266,7 +280,8 @@ def load_bundle(
     )
 
     return GRNBundle(
-        transformer=_patcher(transformer),
+        transformer=_patcher(resident),
+        streamed_model=transformer if low_vram else None,
         vae=_patcher(vae),
         text_encoder=_patcher(text_wrapper.model, text=True),
         text_wrapper=text_wrapper,
@@ -274,6 +289,40 @@ def load_bundle(
         architecture=arch["name"],
         lora_config=lora_config,
     )
+
+
+@contextlib.contextmanager
+def _loaded(patcher: comfy.model_patcher.ModelPatcher, dtype: torch.dtype):
+    device = patcher.load_device
+    autocast = (
+        torch.autocast(device_type=device.type, dtype=dtype)
+        if device.type == "cuda" and dtype != torch.float32
+        else contextlib.nullcontext()
+    )
+    try:
+        model_management.load_models_gpu([patcher], force_full_load=True)
+        with torch.inference_mode(), autocast:
+            yield patcher.model
+    finally:
+        unload = getattr(model_management, "unload_model_and_clones", None)
+        if unload is None:
+            patcher.detach()
+        else:
+            unload(patcher)
+
+
+def parse_aspect_ratio_to_h_div_w(value: str | float) -> float:
+    """Convert width:height labels or legacy numeric height/width values."""
+    if isinstance(value, str) and ":" in value:
+        width, height = map(float, value.partition("(")[0].split(":"))
+        if width <= 0 or height <= 0:
+            raise ValueError("Aspect ratio dimensions must be positive")
+        ratio = height / width
+    else:
+        ratio = float(value)
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError("Aspect ratio must be finite and positive")
+    return ratio
 
 
 def _encode_one(wrapper: T5EncoderModel, prompt: str, device: torch.device):
@@ -290,13 +339,8 @@ def encode_prompts(bundle: GRNBundle, prompt: str, negative_prompt: str, task: s
     prefix = f"<{task}>"
     if not prompt.startswith(("<T2I>", "<T2V>", "<I2V>")):
         prompt = prefix + prompt
-    model_management.load_models_gpu([bundle.text_encoder])
     device = bundle.text_encoder.load_device
-    with torch.inference_mode(), torch.autocast(
-        device_type=device.type,
-        dtype=torch.bfloat16,
-        enabled=device.type == "cuda",
-    ):
+    with _loaded(bundle.text_encoder, bundle.text_wrapper.dtype):
         positive = _encode_one(bundle.text_wrapper, prompt, device)
         negative = _encode_one(bundle.text_wrapper, negative_prompt, device)
     return {
@@ -327,7 +371,9 @@ def generate(
     progress_callback,
     interrupt_callback,
 ):
-    args = bundle.args
+    if steps < 2:
+        raise ValueError("GRN requires at least 2 refinement steps")
+    args = copy(bundle.args)
     task = conditioning["task"]
     if task == "I2V" and first_frame is None:
         raise ValueError("I2V conditioning requires a first_frame IMAGE")
@@ -335,7 +381,7 @@ def generate(
         log.info("Ignoring first_frame because task is %s", task)
 
     pn = resolution.split(" ", 1)[0]
-    ratio = float(aspect_ratio)
+    ratio = parse_aspect_ratio_to_h_div_w(aspect_ratio)
     num_frames = 1 if task == "T2I" else min(
         args.video_frames, int(round(duration * args.video_fps)) + 1
     )
@@ -353,6 +399,7 @@ def generate(
     args.tower_split_index = args.first_full_spatial_size_scale_index + 1
     args.max_infer_steps = int(steps)
     args.min_infer_steps = int(steps)
+    args.complexity_aware_Tmax = int(steps)
     args.cfg_val = float(guidance)
     args.tau = float(temperature)
     args.snr_shift = float(snr_shift)
@@ -360,29 +407,25 @@ def generate(
     args.progress_callback = progress_callback
     args.interrupt_callback = interrupt_callback
 
-    models_for_sampling = [bundle.transformer]
-    if task == "I2V":
-        models_for_sampling.append(bundle.vae)
-    model_management.load_models_gpu(models_for_sampling)
+    model = bundle.streamed_model or bundle.transformer.model
     device = bundle.transformer.load_device
-    positive = _move_condition(conditioning["positive"], device)
-    negative = _move_condition(conditioning["negative"], device)
+    dtype = model.head.norm.weight.dtype
+    first_frame_labels = None
+    if task == "I2V":
+        _, ph, pw = scale_schedule[0]
+        with _loaded(bundle.vae, dtype) as vae:
+            first_frame_labels = model.encode_first_frame(vae, first_frame, ph * 16, pw * 16)
+
     _, _, get_visual_rope_embeds, _ = get_encode_decode_func(
         args.dynamic_scale_schedule
     )
 
-    autocast = (
-        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        if device.type == "cuda"
-        else contextlib.nullcontext()
-    )
     try:
-        with torch.inference_mode(), autocast:
-            _, _, approx_signal = bundle.transformer.model.autoregressive_infer(
-                vae=bundle.vae.model,
+        with _loaded(bundle.transformer, dtype):
+            _, _, approx_signal = model.autoregressive_infer(
                 scale_schedule=scale_schedule,
-                label_B_or_BLT=[positive],
-                negative_label_B_or_BLT=negative,
+                label_B_or_BLT=[_move_condition(conditioning["positive"], device)],
+                negative_label_B_or_BLT=_move_condition(conditioning["negative"], device),
                 g_seed=int(seed),
                 cfg_list=[float(guidance)],
                 tau_list=[float(temperature)],
@@ -391,27 +434,20 @@ def generate(
                 get_visual_rope_embeds=get_visual_rope_embeds,
                 noise_list=None,
                 first_frame_condition=task == "I2V",
-                first_frame_image=first_frame,
+                first_frame_labels=first_frame_labels,
+                chunk_offload_device=(
+                    bundle.transformer.offload_device if bundle.streamed_model is not None else None
+                ),
             )
-        # GRN sampling and HBQ decoding have separate large activation peaks.
-        # Stage them explicitly so transformer weights and cached allocator
-        # segments do not reduce the memory available to the 3D VAE decoder.
-        model_management.unload_all_models()
-        model_management.soft_empty_cache()
-        model_management.load_models_gpu([bundle.vae])
-        with torch.inference_mode(), autocast:
-            images = torch.clamp(
-                (bundle.vae.model.decode(approx_signal, slice=True) + 1) / 2,
-                0,
-                1,
-            ).permute(0, 2, 3, 4, 1)
-        return images[0].float().cpu(), args.fps
     finally:
-        args.progress_callback = None
-        args.interrupt_callback = None
-        for block in bundle.transformer.model.unregistered_blocks:
+        for block in model.unregistered_blocks:
             block.attn.kv_caching(False)
-        bundle.transformer.model.rope2d_freqs_grid = {
-            key: value.cpu()
-            for key, value in bundle.transformer.model.rope2d_freqs_grid.items()
+        model.rope2d_freqs_grid = {
+            key: value.cpu() for key, value in model.rope2d_freqs_grid.items()
         }
+
+    del first_frame_labels
+    with _loaded(bundle.vae, dtype) as vae:
+        signal = approx_signal.to(next(vae.parameters()))
+        images = torch.clamp((vae.decode(signal, slice=True) + 1) / 2, 0, 1)
+        return images[0].permute(1, 2, 3, 0).float().cpu(), args.fps
